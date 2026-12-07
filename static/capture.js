@@ -16,7 +16,7 @@
     let status = null;           // the worker's latest report
     let snapshotPending = false;
 
-    const worker = new Worker('/static/capture-worker.js');
+    const worker = new Worker('/static/capture-worker.js?v=2');
     const $ = sel => document.querySelector(sel);
 
     // ------------------------------------------------------------------ linking the screen

@@ -31,6 +31,13 @@ SNAPSHOT_DIR = Path(os.environ.get("PERCEPTION_SNAPSHOTS", HERE / "snapshots"))
 app = FastAPI(title="Perception")
 
 
+@app.middleware("http")
+async def no_cache(request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/api/modules")
 async def modules():
     """The modules the page should ask for specs: [{name, url}, ...].

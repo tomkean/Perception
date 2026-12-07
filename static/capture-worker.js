@@ -22,16 +22,20 @@
  * now -- a capture button pressed on a phone, say. It answers {pictures: [{post, fields}]}, each handed out once;
  * the next frame goes to each `post`, whole, with the `fields` added to the form.
  */
-// While no module's screen is showing, look only this often: opening a box is noticed within half a second.
+// While no detected screen is showing, look only this often: opening a box is noticed within half a second.
 const IDLE_CHECK_MS = 500;
+// While a detected screen IS showing (e.g. an open box), check at most this often instead of every video frame.
+const ACTIVE_CHECK_MS = 100;
 const SPEC_RETRY_MS = 30000;
 const MODULE_LIST_MS = 30000;
 const SPEC_REFRESH_MS = 60000;      // a module's spec is asked for again this often: a new screen works without a reload
 const STATUS_MS = 500;
-// Pictures on their way to one module at once. Most of a picture's round trip is cutting, encoding and sending it,
-// so with several on the way they follow each other that much more closely. Never more: a slow module still gets fewer
-// pictures, not a queue of stale ones.
-const MAX_IN_FLIGHT = 3;
+const FETCH_TIMEOUT_MS = 5000;
+const SPEC_TIMEOUT_MS = 3000;
+// One picture in flight per screen at a time, reusing one OffscreenCanvas per
+// screen so Chrome never leaks GPU textures or stalls convertToBlob() over
+// multi-hour sessions (~100 ms round-trip = ~10 barrel reads/sec continuously).
+const MAX_IN_FLIGHT = 1;
 
 let reader = null;
 let modules = [];          // {name, url, spec, error, nextTry, screens: {id: status}}
@@ -39,7 +43,42 @@ let lastCheck = 0;
 let lastStatus = 0;
 let snapshotWanted = false;
 const wanted = [];         // whole pictures modules asked for: {m, post, fields}
-const small = new OffscreenCanvas(1, 1);
+// Reuse small detect canvases by size and one send canvas per screen so neither
+// matches() nor send() reallocates GPU backing stores over multi-hour sessions.
+const smallCanvases = new Map();
+const sendCanvases = new Map();
+
+function getSendCanvas(key, rw, rh) {
+    let entry = sendCanvases.get(key);
+    if (!entry) {
+        const canvas = new OffscreenCanvas(rw, rh);
+        entry = { canvas, ctx: canvas.getContext('2d') };
+        sendCanvases.set(key, entry);
+    } else if (entry.canvas.width !== rw || entry.canvas.height !== rh) {
+        entry.canvas.width = rw;
+        entry.canvas.height = rh;
+    }
+    return entry;
+}
+
+function fetchWithTimeout(url, opts = {}, ms = FETCH_TIMEOUT_MS) {
+    const signal = typeof AbortSignal !== 'undefined' && AbortSignal.timeout
+        ? AbortSignal.timeout(ms) : undefined;
+    return fetch(url, signal ? { ...opts, signal } : opts);
+}
+
+function getSmallCanvas(sw, sh) {
+    const key = `${sw}x${sh}`;
+    let entry = smallCanvases.get(key);
+    if (!entry) {
+        const canvas = new OffscreenCanvas(sw, sh);
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        ctx.imageSmoothingQuality = 'high';
+        entry = { canvas, ctx };
+        smallCanvases.set(key, entry);
+    }
+    return entry;
+}
 
 onmessage = e => {
     const msg = e.data;
@@ -99,7 +138,7 @@ async function refreshSpecs() {
         if (now < m.nextTry) continue;
         m.nextTry = now + (m.spec ? SPEC_REFRESH_MS : SPEC_RETRY_MS);
         try {
-            const res = await fetch(`${m.url}/api/perception/spec`);
+            const res = await fetchWithTimeout(`${m.url}/api/perception/spec`, {}, SPEC_TIMEOUT_MS);
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
             const spec = await res.json();
             const screens = {};
@@ -123,7 +162,7 @@ function askForRequests() {
     for (const m of modules) {
         if (!m.spec?.requests || m.asking) continue;
         m.asking = true;
-        fetch(`${m.url}${m.spec.requests}`)
+        fetchWithTimeout(`${m.url}${m.spec.requests}`, {}, SPEC_TIMEOUT_MS)
             .then(res => res.ok ? res.json() : { pictures: [] })
             .then(r => { for (const p of r.pictures ?? []) wanted.push({ m, post: p.post, fields: p.fields ?? {} }); })
             .catch(() => {})
@@ -138,6 +177,7 @@ function sendWanted(frame, w, h) {
     const taken = Date.now();
     const jobs = wanted.splice(0);
     full.convertToBlob({ type: 'image/jpeg', quality: 0.92 }).then(blob => {
+        full.width = 0; full.height = 0;
         for (const { m, post, fields } of jobs) {
             const form = new FormData();
             form.append('file', blob, 'screen.jpg');
@@ -145,11 +185,11 @@ function sendWanted(frame, w, h) {
             form.append('capture_h', h);
             form.append('taken', taken);
             for (const [k, v] of Object.entries(fields)) form.append(k, v);
-            fetch(`${m.url}${post}`, { method: 'POST', body: form })
+            fetchWithTimeout(`${m.url}${post}`, { method: 'POST', body: form })
                 .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); m.pictures.sent++; m.pictures.error = null; })
                 .catch(err => { m.pictures.error = err.message; });
         }
-    });
+    }).catch(() => { full.width = 0; full.height = 0; });
 }
 
 function scaleRegion(region, sc, w, h) {
@@ -171,10 +211,7 @@ function showing(frame, sc, w, h) {
 function matches(frame, sc, detect, w, h) {
     const [x, y, rw, rh] = scaleRegion(detect.region, sc, w, h);
     const [sw, sh] = detect.size;
-    small.width = sw;
-    small.height = sh;
-    const ctx = small.getContext('2d', { willReadFrequently: true });
-    ctx.imageSmoothingQuality = 'high';
+    const { ctx } = getSmallCanvas(sw, sh);
     ctx.drawImage(frame, x, y, rw, rh, 0, 0, sw, sh);
     const px = ctx.getImageData(0, 0, sw, sh).data;
     const ref = detect.pixels;
@@ -195,16 +232,17 @@ function matches(frame, sc, detect, w, h) {
     return da && db ? num / Math.sqrt(da * db) >= detect.min_match : false;
 }
 
-/** Cut the crop out now, while the frame is open; the upload carries on after the frame is closed. */
+/** Cut the crop out now, while the frame is open; reuse one OffscreenCanvas per screen so
+ *  multi-hour sessions never accumulate uncollected GPU textures in Chrome's worker. */
 function send(frame, m, sc, st, w, h) {
     const [x, y, rw, rh] = sc.send?.region ? scaleRegion(sc.send.region, sc, w, h) : [0, 0, w, h];
-    const crop = new OffscreenCanvas(rw, rh);
-    crop.getContext('2d').drawImage(frame, x, y, rw, rh, 0, 0, rw, rh);
+    const { canvas, ctx } = getSendCanvas(`${m.url}:${sc.id}`, rw, rh);
+    ctx.drawImage(frame, x, y, rw, rh, 0, 0, rw, rh);
     st.inFlight++;
     st.last = Date.now();
     const taken = st.last;
     (async () => {
-        const blob = await crop.convertToBlob({ type: 'image/jpeg', quality: sc.send?.quality ?? 0.9 });
+        const blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: sc.send?.quality ?? 0.9 });
         const form = new FormData();
         form.append('file', blob, `${sc.id}.jpg`);
         form.append('screen', sc.id);
@@ -212,7 +250,7 @@ function send(frame, m, sc, st, w, h) {
         form.append('capture_h', h);
         form.append('x', x); form.append('y', y); form.append('w', rw); form.append('h', rh);
         form.append('taken', taken);    // so the module can tell a late answer from the latest picture
-        const res = await fetch(`${m.url}${sc.post}`, { method: 'POST', body: form });
+        const res = await fetchWithTimeout(`${m.url}${sc.post}`, { method: 'POST', body: form });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return (await res.json()).summary ?? '';
     })()
@@ -229,8 +267,8 @@ function onFrame(frame) {
         const full = new OffscreenCanvas(w, h);
         full.getContext('2d').drawImage(frame, 0, 0, w, h);
         full.convertToBlob({ type: 'image/jpeg', quality: 0.95 })
-            .then(blob => postMessage({ type: 'snapshot', blob }))
-            .catch(err => postMessage({ type: 'snapshot', error: err.message }));
+            .then(blob => { full.width = 0; full.height = 0; postMessage({ type: 'snapshot', blob }); })
+            .catch(err => { full.width = 0; full.height = 0; postMessage({ type: 'snapshot', error: err.message }); });
     }
     if (wanted.length) sendWanted(frame, w, h);
     if (now - lastStatus >= STATUS_MS) {
@@ -241,15 +279,34 @@ function onFrame(frame) {
             ({ name, url, error, module: spec?.module, pictures: spec?.requests ? pictures : null,
                screens: (spec?.screens ?? []).map(sc => ({ label: sc.label ?? sc.id, ...screens[sc.id] })) })) });
     }
-    const anyShowing = modules.some(m => Object.values(m.screens).some(st => st.showing));
-    if (!anyShowing && now - lastCheck < IDLE_CHECK_MS) return;
+    // Only count screens WITH a detect rule as "active" — a detect-less screen
+    // (like plant_card at 1s) must not force 15fps GPU readbacks on every frame.
+    const anyDetectedShowing = modules.some(m =>
+        m.spec?.screens.some(sc => sc.detect && m.screens[sc.id]?.showing));
+    const checkGap = anyDetectedShowing ? ACTIVE_CHECK_MS : IDLE_CHECK_MS;
+    if (now - lastCheck < checkGap) return;
     lastCheck = now;
     for (const m of modules) {
         if (!m.spec) continue;
+        // First evaluate screens with detect rules so detect-less background screens
+        // (like plant_card) can yield while a foreground screen (like an open barrel) is active.
+        let moduleDetectedShowing = false;
         for (const sc of m.spec.screens) {
+            if (!sc.detect) continue;
             const st = m.screens[sc.id];
             st.showing = showing(frame, sc, w, h);
-            if (st.showing && st.inFlight < MAX_IN_FLIGHT && now - st.last >= sc.every_ms) send(frame, m, sc, st, w, h);
+            if (st.showing) {
+                moduleDetectedShowing = true;
+                if (st.inFlight < MAX_IN_FLIGHT && now - st.last >= sc.every_ms) send(frame, m, sc, st, w, h);
+            }
+        }
+        for (const sc of m.spec.screens) {
+            if (sc.detect) continue;
+            const st = m.screens[sc.id];
+            st.showing = !moduleDetectedShowing;
+            if (st.showing && st.inFlight < MAX_IN_FLIGHT && now - st.last >= sc.every_ms) {
+                send(frame, m, sc, st, w, h);
+            }
         }
     }
 }
